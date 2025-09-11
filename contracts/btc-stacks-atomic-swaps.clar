@@ -1,0 +1,183 @@
+(define-constant ERR_UNAUTHORIZED (err u401))
+(define-constant ERR_INVALID_SWAP (err u402))
+(define-constant ERR_SWAP_NOT_FOUND (err u403))
+(define-constant ERR_SWAP_EXPIRED (err u404))
+(define-constant ERR_SWAP_ALREADY_COMPLETED (err u405))
+(define-constant ERR_INVALID_BTC_TX (err u406))
+(define-constant ERR_INSUFFICIENT_AMOUNT (err u407))
+(define-constant ERR_INVALID_HASH (err u408))
+
+(define-constant SWAP_TIMEOUT_BLOCKS u144)
+(define-constant MIN_SWAP_AMOUNT u1000000)
+
+(define-map swaps
+    { swap-id: uint }
+    {
+        initiator: principal,
+        responder: (optional principal),
+        stx-amount: uint,
+        btc-amount: uint,
+        hash-lock: (buff 32),
+        btc-tx-id: (optional (buff 32)),
+        status: (string-ascii 20),
+        expiry-height: uint,
+        created-at: uint
+    }
+)
+
+(define-map swap-secrets
+    { swap-id: uint }
+    { secret: (buff 32) }
+)
+
+(define-data-var next-swap-id uint u1)
+
+(define-public (create-swap (btc-amount uint) (stx-amount uint) (hash-lock (buff 32)) (responder (optional principal)))
+    (let (
+        (swap-id (var-get next-swap-id))
+        (expiry-height (+ stacks-block-height SWAP_TIMEOUT_BLOCKS))
+    )
+        (asserts! (>= stx-amount MIN_SWAP_AMOUNT) ERR_INSUFFICIENT_AMOUNT)
+        (asserts! (> btc-amount u0) ERR_INSUFFICIENT_AMOUNT)
+        (asserts! (is-eq (len hash-lock) u32) ERR_INVALID_HASH)
+        (try! (stx-transfer? stx-amount tx-sender (as-contract tx-sender)))
+        (map-set swaps
+            { swap-id: swap-id }
+            {
+                initiator: tx-sender,
+                responder: responder,
+                stx-amount: stx-amount,
+                btc-amount: btc-amount,
+                hash-lock: hash-lock,
+                btc-tx-id: none,
+                status: "pending",
+                expiry-height: expiry-height,
+                created-at: stacks-block-height
+            }
+        )
+        (var-set next-swap-id (+ swap-id u1))
+        (ok swap-id)
+    )
+)
+
+(define-public (accept-swap (swap-id uint))
+    (let (
+        (swap-data (unwrap! (map-get? swaps { swap-id: swap-id }) ERR_SWAP_NOT_FOUND))
+    )
+        (asserts! (is-eq (get status swap-data) "pending") ERR_INVALID_SWAP)
+        (asserts! (< stacks-block-height (get expiry-height swap-data)) ERR_SWAP_EXPIRED)
+        (match (get responder swap-data)
+            specified-responder 
+                (asserts! (is-eq tx-sender specified-responder) ERR_UNAUTHORIZED)
+            (asserts! true ERR_UNAUTHORIZED)
+        )
+        (map-set swaps
+            { swap-id: swap-id }
+            (merge swap-data { status: "accepted", responder: (some tx-sender) })
+        )
+        (ok true)
+    )
+)
+
+(define-public (submit-btc-proof (swap-id uint) (btc-tx-id (buff 32)) (secret (buff 32)))
+    (let (
+        (swap-data (unwrap! (map-get? swaps { swap-id: swap-id }) ERR_SWAP_NOT_FOUND))
+        (expected-hash (get hash-lock swap-data))
+        (actual-hash (sha256 secret))
+    )
+        (asserts! (is-eq (get status swap-data) "accepted") ERR_INVALID_SWAP)
+        (asserts! (< stacks-block-height (get expiry-height swap-data)) ERR_SWAP_EXPIRED)
+        (asserts! (is-eq tx-sender (unwrap! (get responder swap-data) ERR_UNAUTHORIZED)) ERR_UNAUTHORIZED)
+        (asserts! (is-eq actual-hash expected-hash) ERR_INVALID_HASH)
+        (asserts! (is-eq (len btc-tx-id) u32) ERR_INVALID_BTC_TX)
+        (map-set swaps
+            { swap-id: swap-id }
+            (merge swap-data { 
+                status: "btc-submitted", 
+                btc-tx-id: (some btc-tx-id)
+            })
+        )
+        (map-set swap-secrets { swap-id: swap-id } { secret: secret })
+        (ok true)
+    )
+)
+
+(define-public (complete-swap (swap-id uint))
+    (let (
+        (swap-data (unwrap! (map-get? swaps { swap-id: swap-id }) ERR_SWAP_NOT_FOUND))
+        (responder (unwrap! (get responder swap-data) ERR_UNAUTHORIZED))
+    )
+        (asserts! (is-eq (get status swap-data) "btc-submitted") ERR_INVALID_SWAP)
+        (asserts! (< stacks-block-height (get expiry-height swap-data)) ERR_SWAP_EXPIRED)
+        (asserts! (is-eq tx-sender (get initiator swap-data)) ERR_UNAUTHORIZED)
+        (try! (as-contract (stx-transfer? (get stx-amount swap-data) tx-sender responder)))
+        (map-set swaps
+            { swap-id: swap-id }
+            (merge swap-data { status: "completed" })
+        )
+        (ok true)
+    )
+)
+
+(define-public (refund-swap (swap-id uint))
+    (let (
+        (swap-data (unwrap! (map-get? swaps { swap-id: swap-id }) ERR_SWAP_NOT_FOUND))
+        (initiator (get initiator swap-data))
+    )
+        (asserts! (>= stacks-block-height (get expiry-height swap-data)) ERR_SWAP_EXPIRED)
+        (asserts! (not (is-eq (get status swap-data) "completed")) ERR_SWAP_ALREADY_COMPLETED)
+        (asserts! (is-eq tx-sender initiator) ERR_UNAUTHORIZED)
+        (try! (as-contract (stx-transfer? (get stx-amount swap-data) tx-sender initiator)))
+        (map-set swaps
+            { swap-id: swap-id }
+            (merge swap-data { status: "refunded" })
+        )
+        (ok true)
+    )
+)
+
+(define-public (cancel-swap (swap-id uint))
+    (let (
+        (swap-data (unwrap! (map-get? swaps { swap-id: swap-id }) ERR_SWAP_NOT_FOUND))
+        (initiator (get initiator swap-data))
+    )
+        (asserts! (is-eq (get status swap-data) "pending") ERR_INVALID_SWAP)
+        (asserts! (is-eq tx-sender initiator) ERR_UNAUTHORIZED)
+        (try! (as-contract (stx-transfer? (get stx-amount swap-data) tx-sender initiator)))
+        (map-set swaps
+            { swap-id: swap-id }
+            (merge swap-data { status: "cancelled" })
+        )
+        (ok true)
+    )
+)
+
+(define-read-only (get-swap (swap-id uint))
+    (map-get? swaps { swap-id: swap-id })
+)
+
+(define-read-only (get-swap-secret (swap-id uint))
+    (map-get? swap-secrets { swap-id: swap-id })
+)
+
+(define-read-only (get-next-swap-id)
+    (var-get next-swap-id)
+)
+
+(define-read-only (is-swap-expired (swap-id uint))
+    (match (map-get? swaps { swap-id: swap-id })
+        swap-data (>= stacks-block-height (get expiry-height swap-data))
+        false
+    )
+)
+
+(define-read-only (verify-hash-lock (secret (buff 32)) (hash-lock (buff 32)))
+    (is-eq (sha256 secret) hash-lock)
+)
+
+(define-read-only (get-swap-status (swap-id uint))
+    (match (map-get? swaps { swap-id: swap-id })
+        swap-data (some (get status swap-data))
+        none
+    )
+)
