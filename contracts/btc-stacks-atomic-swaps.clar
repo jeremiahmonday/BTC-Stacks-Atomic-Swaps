@@ -32,6 +32,28 @@
 
 (define-data-var next-swap-id uint u1)
 
+(define-map swap-board-by-status
+    { status: (string-ascii 20), index: uint }
+    { swap-id: uint }
+)
+
+(define-map status-counters
+    { status: (string-ascii 20) }
+    { count: uint }
+)
+
+(define-private (increment-status-counter (status (string-ascii 20)))
+    (let (
+        (current-count (default-to u0 (get count (map-get? status-counters { status: status }))))
+    )
+        (map-set status-counters { status: status } { count: (+ current-count u1) })
+        (map-set swap-board-by-status 
+            { status: status, index: current-count }
+            { swap-id: (- (var-get next-swap-id) u1) }
+        )
+    )
+)
+
 (define-public (create-swap (btc-amount uint) (stx-amount uint) (hash-lock (buff 32)) (responder (optional principal)))
     (let (
         (swap-id (var-get next-swap-id))
@@ -56,6 +78,7 @@
             }
         )
         (var-set next-swap-id (+ swap-id u1))
+        (increment-status-counter "pending")
         (ok swap-id)
     )
 )
@@ -180,4 +203,65 @@
         swap-data (some (get status swap-data))
         none
     )
+)
+
+(define-read-only (get-swaps-by-status (status (string-ascii 20)) (limit uint))
+    (let (
+        (total-count (default-to u0 (get count (map-get? status-counters { status: status }))))
+        (max-items (if (> limit total-count) total-count limit))
+    )
+        (map get-swap-from-board 
+            (list-indices max-items status)
+        )
+    )
+)
+
+(define-private (list-indices (count uint) (status (string-ascii 20)))
+    (if (is-eq count u0)
+        (list)
+        (if (is-eq count u1)
+            (list u0)
+            (if (is-eq count u2)
+                (list u0 u1)
+                (if (is-eq count u3)
+                    (list u0 u1 u2)
+                    (if (is-eq count u4)
+                        (list u0 u1 u2 u3)
+                        (if (is-eq count u5)
+                            (list u0 u1 u2 u3 u4)
+                            (if (is-eq count u6)
+                                (list u0 u1 u2 u3 u4 u5)
+                                (if (is-eq count u7)
+                                    (list u0 u1 u2 u3 u4 u5 u6)
+                                    (if (is-eq count u8)
+                                        (list u0 u1 u2 u3 u4 u5 u6 u7)
+                                        (if (is-eq count u9)
+                                            (list u0 u1 u2 u3 u4 u5 u6 u7 u8)
+                                            (list u0 u1 u2 u3 u4 u5 u6 u7 u8 u9)
+                                        )
+                                    )
+                                )
+                            )
+                        )
+                    )
+                )
+            )
+        )
+    )
+)
+
+(define-private (get-swap-from-board (index uint))
+    none
+)
+
+(define-read-only (get-status-count (status (string-ascii 20)))
+    (default-to u0 (get count (map-get? status-counters { status: status })))
+)
+
+(define-read-only (get-all-pending-swaps (limit uint))
+    (get-swaps-by-status "pending" limit)
+)
+
+(define-read-only (get-all-accepted-swaps (limit uint))
+    (get-swaps-by-status "accepted" limit)
 )
